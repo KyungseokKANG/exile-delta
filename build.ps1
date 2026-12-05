@@ -39,6 +39,11 @@ if ($RefreshData -or -not (Test-Path "$root\data\names_ko.json") -or -not (Test-
     if ($RefreshData) { python "$root\tools\build_names.py" --refresh } else { python "$root\tools\build_names.py" }
     if ($LASTEXITCODE -ne 0) { throw 'names build failed' }
 }
+# rare item name words (official KR, game Words table) - needs Node (npx). skip on failure (keep existing file)
+if ($RefreshData -or -not (Test-Path "$root\data\rare_words.json")) {
+    python "$root\tools\build_rare_words.py"
+    if ($LASTEXITCODE -ne 0) { Write-Host "      (rare_words skipped)" }
+}
 python "$root\tools\make_icon.py"
 if ($LASTEXITCODE -ne 0) { throw 'icon build failed' }
 

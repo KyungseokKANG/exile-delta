@@ -167,10 +167,13 @@ def _dict() -> _Dict:
 
 def reload() -> None:
     """번역 사전이 자동 갱신된 뒤 다시 읽기."""
-    global _D, _NAME_REV
+    global _D, _NAME_REV, _RARE_NAMES, _AFFIX, _RARE_WORDS
     with _LOCK:
         _D = None
     _NAME_REV = None
+    _RARE_NAMES = None
+    _AFFIX = None
+    _RARE_WORDS = None
     _PASSIVE_CACHE.clear()
 
 
@@ -288,6 +291,130 @@ def name_ko(en: str) -> str:
             rev.setdefault(e, ko)
         _NAME_REV = rev
     return _NAME_REV.get(en, "")
+
+
+_RARE_NAMES: dict[str, str] | None = None
+_AFFIX: tuple[dict[str, str], dict[str, str]] | None = None
+
+
+def _rare_dict() -> dict[str, str]:
+    global _RARE_NAMES
+    if _RARE_NAMES is None:
+        try:
+            _RARE_NAMES = json.loads(resource_path("data/rare_names.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            _RARE_NAMES = {}
+    return _RARE_NAMES
+
+
+def _common_edge(strs: list[str], suffix: bool) -> str:
+    """여러 한글 이름의 공통 앞부분(접두) 또는 공통 뒷부분(접미)을 단어 단위로."""
+    if len(strs) < 2:
+        return ""
+    xs = [s[::-1] for s in strs] if suffix else strs
+    a, b = min(xs), max(xs)
+    i = 0
+    while i < len(a) and i < len(b) and a[i] == b[i]:
+        i += 1
+    c = a[:i][::-1] if suffix else a[:i]
+    if " " not in c:
+        return ""
+    return c[c.find(" ") + 1:] if suffix else c[:c.rfind(" ")]
+
+
+def _affix_maps() -> tuple[dict[str, str], dict[str, str]]:
+    """rare_names 사전에서 레어 이름의 접두/접미 단어 사전을 뽑아 둔다 (한 번만).
+    사전에 통째로는 없는 조합도 '접두어 접미어' 단어별로 합성해서 한글화하기 위함."""
+    global _AFFIX
+    if _AFFIX is not None:
+        return _AFFIX
+    from collections import Counter
+
+    pre2: dict[str, Counter] = {}
+    suf2: dict[str, Counter] = {}
+    pre_m: dict[str, list] = {}
+    suf_m: dict[str, list] = {}
+    for en, ko in _rare_dict().items():
+        ew = en.split()
+        if len(ew) != 2:
+            continue
+        kw = ko.split()
+        pre_m.setdefault(ew[0], []).append(ko)
+        suf_m.setdefault(ew[1], []).append(ko)
+        if len(kw) == 2:  # 영2+한2: 자리끼리 1:1 대응이 깨끗함
+            pre2.setdefault(ew[0], Counter())[kw[0]] += 1
+            suf2.setdefault(ew[1], Counter())[kw[1]] += 1
+    pre = {w: c.most_common(1)[0][0] for w, c in pre2.items()}
+    suf = {w: c.most_common(1)[0][0] for w, c in suf2.items()}
+    for w, kos in pre_m.items():  # 영2+한2 에 안 나온 단어는 공통 접두/접미로 보완
+        if w not in pre:
+            p = _common_edge(kos, suffix=False)
+            if p:
+                pre[w] = p
+    for w, kos in suf_m.items():
+        if w not in suf:
+            s = _common_edge(kos, suffix=True)
+            if s:
+                suf[w] = s
+    _AFFIX = (pre, suf)
+    return _AFFIX
+
+
+_RARE_WORDS: tuple[dict, dict, list] | None = None
+
+
+def _rare_words() -> tuple[dict, dict, list]:
+    """게임 데이터 Words 테이블의 레어 이름 접두어·접미어 공식 한글 (tools/build_rare_words.py 로 생성)."""
+    global _RARE_WORDS
+    if _RARE_WORDS is None:
+        try:
+            d = json.loads(resource_path("data/rare_words.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = {}
+        pre, suf = d.get("pre") or {}, d.get("suf") or {}
+        _RARE_WORDS = (pre, suf, sorted(pre, key=len, reverse=True))  # 긴 접두어 먼저 ("deep sea")
+    return _RARE_WORDS
+
+
+def _official_rare(key: str) -> str:
+    """'접두어 접미어' 를 공식 단어 사전으로 번역 (현재 패치의 게임 표시 그대로)."""
+    pre, suf, order = _rare_words()
+    for p in order:
+        if key.startswith(p + " "):
+            ko = suf.get(key[len(p) + 1:])
+            if not ko:
+                continue
+            if isinstance(ko, list):  # 같은 영문 접미어가 아이템 종류마다 다르게 번역됨 → 실제 이름 사전으로 고름
+                full = _rare_dict().get(key, "")
+                rest = full[len(pre[p]):].strip() if full.startswith(pre[p]) else ""
+                ko = rest if rest in ko else ko[0]
+            return f"{pre[p]} {ko}"
+    return ""
+
+
+def item_name_ko(en: str) -> str:
+    """영문 아이템 이름(레어·마법·주얼의 게임 생성 이름) → 한글. 베이스·유니크 먼저, 다음
+    공식 레어 단어(data/rare_words.json: 게임 Words 테이블 접두어+접미어), 없으면
+    옛 이름 사전(data/rare_names.json), 그래도 없으면 단어별 합성. 못 찾으면 빈 문자열."""
+    if not en:
+        return ""
+    hit = name_ko(en)
+    if hit:
+        return hit
+    key = en.strip().lower()
+    hit = _official_rare(key)
+    if hit:
+        return hit
+    rd = _rare_dict()
+    if key in rd:
+        return rd[key]
+    w = key.split()
+    if len(w) == 2:  # 사전에 없는 조합: 접두어·접미어를 따로 번역해 합성
+        pre, suf = _affix_maps()
+        p, s = pre.get(w[0]), suf.get(w[1])
+        if p and s:
+            return f"{p} {s}"
+    return ""
 
 
 _RANGE_RE = re.compile(r"\((-?[\d.]+)-(-?[\d.]+)\)")

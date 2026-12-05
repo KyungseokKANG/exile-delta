@@ -63,6 +63,31 @@ def dig(obj, *path):
     return obj
 
 
+# 게임에서 뽑은 한↔영 이름 사전 (레어·마법·주얼의 생성 이름까지). 공식 데이터는 영문만 주므로 이걸로 한글화.
+RARE_NAMES_URL = ("https://raw.githubusercontent.com/chomg88/colding-poe-ko2en/main/"
+                  "web/public/data/dict-names-3ce7c78318.json.gz")
+
+
+def build_rare_names(refresh: bool) -> None:
+    """chomg88/colding-poe-ko2en 의 이름 사전(한→영 13만여개)을 영→한 으로 뒤집어 data/rare_names.json 생성."""
+    import gzip
+
+    cp = CACHE / "chomg88_names.json.gz"
+    try:
+        download(RARE_NAMES_URL, cp, refresh)
+        d = json.loads(gzip.decompress(cp.read_bytes()).decode("utf-8"))
+    except Exception as e:  # noqa: BLE001 - 네트워크 실패 시 기존 파일 유지
+        print(f"rare_names.json: skip ({e})")
+        return
+    rev: dict[str, str] = {}
+    for ko, en in d.items():
+        if isinstance(en, str) and en.strip():
+            rev.setdefault(en.strip().lower(), ko.strip())
+    (OUT_DIR / "rare_names.json").write_text(
+        json.dumps(rev, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    print(f"rare_names.json: {len(rev)} names")
+
+
 def main(refresh: bool | None = None) -> None:
     if refresh is None:
         refresh = "--refresh" in sys.argv
@@ -82,6 +107,7 @@ def main(refresh: bool | None = None) -> None:
     (OUT_DIR / "names_ko.json").write_text(json.dumps({"names": names}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"names_ko.json: {len(names)} names")
     build_ko_en(refresh)
+    build_rare_names(refresh)
 
 
 PH_RE = re.compile(r"\{(\d+)\}")

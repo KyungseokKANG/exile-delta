@@ -314,6 +314,8 @@ def main() -> int:
                 # 게임이 아직 클립보드를 잡고 있으면 빈 값이 옴 → 조금 뒤 다시 읽기 (첫 Ctrl+C 가 씹히던 문제)
                 QTimer.singleShot((60, 120, 250, 400, 700)[attempt], lambda: self._on_clipboard(attempt + 1))
                 return
+            if text and text == QApplication.instance().property("ed_own_clip"):
+                return  # 옵션 창의 'PoB 복사' 로 앱이 직접 넣은 글
             if self._show_map(text):
                 return
             item = parse_item(text)

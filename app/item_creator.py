@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 import ko2en
-from dialogs import SearchEdit
+from dialogs import LayerPopup, SearchEdit
 from overlay import Overlay
 
 DIM = "#968b7a"
@@ -47,6 +47,35 @@ def _nm(en: str) -> str:
     return f"{ko}  ({en})" if ko and ko != en else en
 
 
+# 아이템 종류(클래스) 한글. PoB 종류는 "Body Armour: Armour/Energy Shield" 처럼 '종류: 서브/서브'
+TYPE_KO = {
+    "Body Armour": "갑옷", "Helmet": "투구", "Gloves": "장갑", "Boots": "장화",
+    "Shield": "방패", "Quiver": "화살통", "Amulet": "목걸이", "Ring": "반지", "Belt": "허리띠",
+    "One Handed Sword": "한손 검", "Two Handed Sword": "양손 검",
+    "One Handed Axe": "한손 도끼", "Two Handed Axe": "양손 도끼",
+    "One Handed Mace": "한손 철퇴", "Two Handed Mace": "양손 철퇴",
+    "Sceptre": "셉터", "Wand": "마법봉", "Staff": "지팡이", "Bow": "활",
+    "Dagger": "단검", "Claw": "클로", "Fishing Rod": "낚싯대",
+    "Jewel": "주얼", "Flask": "플라스크",
+}
+SUBTYPE_KO = {
+    "Armour": "방어구", "Evasion": "회피", "Energy Shield": "에너지 보호막", "Ward": "워드",
+    "Talisman": "부적", "Rune Dagger": "룬 단검", "Thrusting": "찌르기", "Warstaff": "전투 지팡이",
+    "Abyss": "심연", "Cluster": "클러스터",
+    "Hybrid": "복합", "Life": "생명력", "Mana": "마나", "Utility": "유틸리티",
+}
+
+
+def _type_ko(t: str) -> str:
+    """'Body Armour: Armour/Energy Shield' → '갑옷: 방어구/에너지 보호막' (콜론·슬래시 단위로 번역)."""
+    head, _, tail = t.partition(": ")
+    head_ko = TYPE_KO.get(head) or ko2en.name_ko(head) or head
+    if not tail:
+        return head_ko
+    sub_ko = "/".join(SUBTYPE_KO.get(p) or ko2en.name_ko(p) or p for p in tail.split("/"))
+    return f"{head_ko}: {sub_ko}"
+
+
 class ItemCreator(QWidget):
     def __init__(self, page, parent=None):
         super().__init__(parent, Qt.WindowType.Window)
@@ -59,6 +88,10 @@ class ItemCreator(QWidget):
         self.catalog: dict | None = None
         self.busy = 0
         self.edit_mode = False
+        self.add_mode = False
+        self.add_path = ""
+        self._cand_slots: list[dict] = []
+        self._slots_ready = False  # draft_slots 응답을 받았는지 (로딩 중 vs 넣을 부위 없음 구분)
         self._pending_edit: dict | None = None
         self.setObjectName("CreatorWin")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -192,6 +225,15 @@ class ItemCreator(QWidget):
         self.status = QLabel()
         self.status.setStyleSheet(f"color: {DIM};")
         btns.addWidget(self.status, 1)
+        self.slot_pick_lab = QLabel("넣을 부위")
+        self.slot_pick_lab.setStyleSheet("color: #c8a96a;")
+        self.slot_pick_lab.setVisible(False)
+        btns.addWidget(self.slot_pick_lab)
+        self.slot_pick = QComboBox()
+        self.slot_pick.setMinimumWidth(220)
+        self.slot_pick.setVisible(False)
+        self.slot_pick.activated.connect(self._pick_slot)
+        btns.addWidget(self.slot_pick)
         self.reset_btn = QPushButton("원래대로")
         self.reset_btn.setToolTip("지금 장착한 아이템 상태로 되돌립니다 (아직 적용 안 한 변경 취소)")
         self.reset_btn.clicked.connect(lambda: self._new({"from": "equipped"}))
@@ -211,6 +253,7 @@ class ItemCreator(QWidget):
         self.range_labels: dict[tuple, QLabel] = {}
         self.row_state: dict[tuple, tuple] = {}  # (kind, idx) -> (묶음 key, modId, range) 줄마다 고른 옵션
         self.row_lines: dict[tuple, int] = {}
+        self.popup = LayerPopup(self)  # 완료·실패 안내 (창 안 레이어 팝업, Esc/✕ 로 닫힘)
 
     # ================================================================ 열기
     def open_for(self, slot: str, label: str, edit: bool = False) -> None:
@@ -220,6 +263,11 @@ class ItemCreator(QWidget):
             return
         self.slot, self.slot_label, self.cid = slot, label, c["id"]
         self.edit_mode = edit
+        self.add_mode = False
+        for i in range(self.tabs.count()):
+            self.tabs.setTabVisible(i, True)
+        self.slot_pick.setVisible(False)
+        self.slot_pick_lab.setVisible(False)
         self.left.setVisible(not edit)
         self.reset_btn.setVisible(edit)
         self.equip_btn.setText("변경 적용" if edit else "이 슬롯에 장착")
@@ -229,6 +277,7 @@ class ItemCreator(QWidget):
         self.res_title.setText(f"<span style='color:#c8a96a; font-weight:bold'>장착 시 변화</span>"
                                f" <span style='color:{DIM}'>· {html.escape(label)} · 지금 장비 대비</span>")
         self.info = None
+        self.popup.close_popup()
         self._clear_body()
         self.title.setText("왼쪽에서 유니크 / 베이스 / 텍스트를 골라 시작하세요")
         self.result.setText("")
@@ -255,6 +304,9 @@ class ItemCreator(QWidget):
             return
         self.slot, self.slot_label, self.cid = slot, label, c["id"]
         self.edit_mode = False
+        self.add_mode = False
+        self.slot_pick.setVisible(False)
+        self.slot_pick_lab.setVisible(False)
         self.left.setVisible(False)
         self.reset_btn.setVisible(False)
         self.equip_btn.setText("이 슬롯에 장착")
@@ -263,6 +315,7 @@ class ItemCreator(QWidget):
         self.res_title.setText(f"<span style='color:#c8a96a; font-weight:bold'>장착 시 변화</span>"
                                f" <span style='color:{DIM}'>· {html.escape(label)} · 지금 장비 대비</span>")
         self.info = None
+        self.popup.close_popup()
         self._clear_body()
         self.result.setText("")
         self.status.setText("불러오는 중…")
@@ -271,6 +324,96 @@ class ItemCreator(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def open_add(self, path: str) -> None:
+        """＋ 유니크 / ＋ 레어: 부위 없이 만든 뒤, 들어갈 수 있는 부위를 골라 장비에 꽂기."""
+        c = self.page._cur()
+        if c is None:
+            return
+        self.slot, self.slot_label, self.cid = "", "", c["id"]
+        self.edit_mode = False
+        self.add_mode = True
+        self.add_path = path
+        uni = path == "unique"
+        self.left.setVisible(True)
+        self.reset_btn.setVisible(False)
+        # 고른 갈래의 탭만 보여줌 (0=유니크, 1=베이스로 만들기, 2=레어 예시, 3=텍스트)
+        for i in range(self.tabs.count()):
+            self.tabs.setTabVisible(i, i == (0 if uni else 1))
+        self.tabs.setCurrentIndex(0 if uni else 1)
+        kind = "유니크" if uni else "레어"
+        self.equip_btn.setText("장비 목록에 추가")
+        self.equip_btn.setToolTip("바로 장착하지 않고 빌드 아이템 목록에만 넣어요 — 장비 칸 드롭다운에서 고르면 그때 장착됩니다")
+        self.resize(1240, self.height())
+        self.setWindowTitle(f"아이템 추가 ({kind}) — {c['name']}")
+        self.head.setText(f"넣을 {kind} 아이템 만들기")
+        self.res_title.setText("<span style='color:#c8a96a; font-weight:bold'>이 부위에 끼면</span>"
+                               f" <span style='color:{DIM}'>· 미리보기일 뿐 자동 장착은 안 함 · 추가하면 드롭다운에 선택지로 떠요</span>")
+        self.info = None
+        self.popup.close_popup()
+        self._cand_slots = []
+        self._slots_ready = False
+        self._clear_body()
+        self.title.setText(f"왼쪽에서 {kind}를 골라 시작하세요")
+        self.result.setText("")
+        self.status.setText("목록 불러오는 중…")
+        self.equip_btn.setEnabled(False)
+        self.slot_pick.setVisible(False)
+        self.slot_pick_lab.setVisible(False)
+        self.u_list.clear()
+        self.r_list.clear()
+        self.b_type.clear()
+        self.b_list.clear()
+        self.page._ensure_loaded()
+        self.client.call("item_catalog", {"slot": ""}, self._got_catalog, self._err)  # 슬롯 무관 전체 목록
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _after_new_add(self, r: dict) -> None:
+        self._slots_ready = False
+        self._show(r, rebuild=True)
+        if not isinstance(r, dict) or r.get("error"):
+            return
+        self.status.setText("넣을 수 있는 부위 찾는 중…")
+        self.client.call("draft_slots", {}, self._got_slots, self._err)
+
+    def _got_slots(self, r: dict) -> None:
+        from equipment_panel import disp_name, slot_name
+
+        slots = (r or {}).get("slots") or []
+        self._cand_slots = slots
+        self._slots_ready = True
+        self.slot_pick.blockSignals(True)
+        self.slot_pick.clear()
+        for s in slots:
+            cur = disp_name({"name": s.get("current"), "title": s.get("title"), "base": s.get("base"),
+                             "rarity": s.get("rarity")}) if s.get("current") else "빈 칸"
+            self.slot_pick.addItem(f"{slot_name(s)} · {cur}", s["slot"])
+        self.slot_pick.blockSignals(False)
+        if not slots:
+            self.slot_pick.setVisible(False)
+            self.slot_pick_lab.setVisible(False)
+            self.status.setText("지금 낄 부위는 없지만 목록엔 추가할 수 있어요")
+            self._render_result(self.info or {})  # 결과칸도 '찾는 중' 대신 안내로 (버튼도 _render_result 에서 처리)
+            return
+        self.slot_pick_lab.setVisible(True)
+        self.slot_pick.setVisible(True)
+        self.status.setText("")
+        default_i = next((i for i, s in enumerate(slots) if not s.get("current")), 0)  # 빈 칸 우선
+        self.slot_pick.setCurrentIndex(default_i)
+        self._apply_pick(slots[default_i])
+
+    def _pick_slot(self, i: int) -> None:
+        if 0 <= i < len(self._cand_slots):
+            self._apply_pick(self._cand_slots[i])
+
+    def _apply_pick(self, s: dict) -> None:
+        from equipment_panel import slot_name
+
+        self.slot = s["slot"]
+        self.slot_label = slot_name(s)
+        self._edit({"slot": s["slot"]}, rebuild=False)  # esDraftSlot 바꿔 '지금 장비 대비' 재계산
 
     def _got_catalog(self, r: dict) -> None:
         self.catalog = r
@@ -284,8 +427,8 @@ class ItemCreator(QWidget):
         self.tabs.setTabEnabled(2, bool(r.get("rares")))
         self.b_type.blockSignals(True)
         self.b_type.clear()
-        for bt in r.get("baseTypes") or []:
-            self.b_type.addItem(bt["type"], bt["type"])
+        for bt in sorted(r.get("baseTypes") or [], key=lambda bt: _type_ko(bt["type"])):
+            self.b_type.addItem(_type_ko(bt["type"]), bt["type"])  # 한글 종류 표시, data 는 영문
         self.b_type.blockSignals(False)
         self._fill_bases()
 
@@ -345,10 +488,12 @@ class ItemCreator(QWidget):
         self.row_lines.clear()
         self.status.setText("만드는 중…")
         self.page._ensure_loaded()
-        self.client.call("draft_new", {"spec": spec}, lambda r: self._show(r, rebuild=True), self._err)
+        cb = self._after_new_add if self.add_mode else (lambda r: self._show(r, rebuild=True))
+        self.client.call("draft_new", {"spec": spec}, cb, self._err)
 
     def _err(self, m: str) -> None:
-        self.status.setText(f"실패: {m}")
+        self.status.setText("")
+        self.popup.show_msg("실패했어요", html.escape(str(m)), "error")
 
     # ================================================================ 편집
     def _edit(self, spec: dict, rebuild: bool) -> None:
@@ -916,39 +1061,85 @@ class ItemCreator(QWidget):
 
     # ================================================================ 결과 / 장착
     def _render_result(self, r: dict) -> None:
+        if self.add_mode and not self.slot:
+            if not self._slots_ready:
+                self.result.setText(f"<span style='color:{DIM}'>넣을 부위를 찾는 중…</span>")
+                self.equip_btn.setEnabled(False)
+            else:
+                # 지금 낄 부위는 없어도 '장비 목록에 추가'는 가능 (나중에 쓸 수 있게 목록에 넣어 둠)
+                self.result.setText("<span style='color:#e0a060'>지금 바로 낄 수 있는 부위는 없어요.</span>"
+                                    f"<br><span style='color:{DIM}'>양손 무기를 들고 있으면 방패·보조무기를 보조 손(무기 2)에"
+                                    " 낄 수 없어요. 그래도 아래 <b>'장비 목록에 추가'</b>로 넣어 두면, 양손 무기를 뺀 뒤"
+                                    " 무기 2 드롭다운에서 고를 수 있어요.</span>")
+                self.equip_btn.setEnabled(True)
+            return
         if r.get("valid") is None:
             self.result.setText(f"<span style='color:#e0644c'>이 아이템은 {html.escape(self.slot_label)} 에 넣을 수 없습니다.</span>")
             self.equip_btn.setEnabled(False)
             return
+        from equipment_panel import disp_name
+
         replacing = ""
         eq = (self.page.equip.data or {}).get("slots") or []
         for s in eq + [{"slot": f["slot"], "item": f.get("item")} for f in (self.page.equip.flasks or {}).get("flasks") or []]:
             if s["slot"] == self.slot and s.get("item"):
-                replacing = s["item"]["name"]
+                replacing = disp_name(s["item"])  # 지금 그 자리 아이템 (한글 이름)
         fake = {"base_stats": r.get("base_stats") or {},
                 "slots": [{"slot": self.slot, "label": self.slot_label, "stats": r.get("stats") or {}, "replacing": replacing}]}
         self.result.setText(Overlay._pob_html(fake))
         self.equip_btn.setEnabled(True)
+
+    def _item_disp(self) -> str:
+        """지금 만든 아이템의 한글 표시 이름 (팝업 안내용)."""
+        from equipment_panel import disp_name
+
+        r = self.info or {}
+        return disp_name({"name": r.get("name"), "title": r.get("title"), "base": r.get("base"),
+                          "rarity": r.get("rarity")})
 
     def _equip(self) -> None:
         if not self.info:
             return
         c = self.page._cur()
         if c is None or c["id"] != self.cid:
-            self.status.setText("캐릭터가 바뀌었습니다. 창을 다시 열어 주세요.")
+            self.popup.show_msg("캐릭터가 바뀌었어요", "이 창을 닫고 다시 열어 주세요.", "warn")
             return
         self.equip_btn.setEnabled(False)
-        self.status.setText("장착 중…")
+        self.status.setText("추가 중…" if self.add_mode else "장착 중…")
         cid = self.cid
 
         def ok(res):
-            self.page._apply_result(cid, res, f"{self.slot_label} 옵션 변경 적용" if self.edit_mode else f"{self.slot_label} 에 새 아이템 장착")
+            if self.add_mode:
+                msg = "아이템 목록에 추가"
+            elif self.edit_mode:
+                msg = f"{self.slot_label} 옵션 변경 적용"
+            else:
+                msg = f"{self.slot_label} 에 새 아이템 장착"
+            self.page._apply_result(cid, res, msg)
             self.page.equip.refresh(full=True)
             tw = self.page._tree_win
             if tw is not None and tw.isVisible() and tw.cid == cid and self.slot.startswith("Jewel"):
                 tw.bind(c)
-            self.status.setText("적용했습니다 (빌드에 저장됨)" if self.edit_mode else
-                                "장착했습니다 (빌드에 저장됨 · 장비 칸 드롭다운에서 예전 아이템으로 되돌릴 수 있음)")
+            self.status.setText("")
+            name = html.escape(self._item_disp())
+            if self.add_mode:
+                self.popup.show_msg("장비 목록에 추가했어요",
+                                    f"<b>{name}</b><br><br>장비 칸 드롭다운에서 고르면 그때 장착돼요."
+                                    f"<br><span style='color:{DIM}'>(자동으로 장착하지는 않아요)</span>")
+            elif self.edit_mode:
+                self.popup.show_msg("옵션 변경을 적용했어요",
+                                    f"<b>{html.escape(self.slot_label)}</b> · {name}<br><br>빌드에 저장됐어요.")
+            else:
+                self.popup.show_msg(f"{self.slot_label} 에 장착했어요",
+                                    f"<b>{name}</b><br><br>빌드에 저장됐어요."
+                                    f"<br><span style='color:{DIM}'>장비 칸 드롭다운에서 예전 아이템으로 되돌릴 수 있어요.</span>")
             self.equip_btn.setEnabled(True)
 
-        self.client.call("draft_replace" if getattr(self, "edit_mode", False) else "draft_equip", {"slot": self.slot}, ok, self._err)
+        def fail(m):
+            self.equip_btn.setEnabled(True)
+            self._err(m)
+
+        if self.add_mode:
+            self.client.call("draft_add", {}, ok, fail)
+        else:
+            self.client.call("draft_replace" if getattr(self, "edit_mode", False) else "draft_equip", {"slot": self.slot}, ok, fail)

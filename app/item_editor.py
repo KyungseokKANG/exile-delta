@@ -12,6 +12,7 @@ import sys
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QCursor, QDoubleValidator, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFrame,
@@ -27,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from itemmodel import ItemModel, Mod, badge, cat_scalar, compose_en, get_quality, is_anoint, scale_numbers, set_quality
+from itemmodel import SEP, ItemModel, Mod, badge, cat_scalar, compose_en, get_quality, is_anoint, scale_numbers, set_quality
 from overlay import COL, DIM, SPIN, Overlay
 
 NUM_RE = re.compile(r"\d+(?:\.\d+)?")  # 부호(+/-)는 글자로 남기고 숫자만 입력칸
@@ -43,6 +44,19 @@ FLAG_KO = {"Corrupted": "타락", "Searing Exarch Item": "작열의 총주교", 
 FLAG_COLOR = {"타락": "#e0644c", "작열의 총주교": "#e8a25a", "세계 포식자": "#9fb5ff"}
 SUB_COLOR = {"exarch": "#e8a25a", "eater": "#9fb5ff", "eldritch": "#c8a96a", "corrupted": "#e0644c"}
 ANOINT_COLOR = "#7fc7d7"
+
+
+def pob_item_text(text: str) -> str:
+    """compose_en 결과를 PoB Create custom 용으로 다듬기.
+    PoB 글꼴은 한글을 못 그려서, 한글로 남은 희귀 이름은 베이스 이름으로 바꾼다."""
+    lines = text.split("\n")
+    end = lines.index(SEP) if SEP in lines else len(lines)
+    for i in range(end):
+        ln = lines[i]
+        if not ln.isascii() and not ln.startswith(("Item Class:", "Rarity:")):
+            nxt = lines[i + 1] if i + 1 < end else ""
+            lines[i] = nxt if nxt.isascii() and nxt else "Copied Item"
+    return "\n".join(lines)
 
 
 def _pob_src():
@@ -514,6 +528,16 @@ class ItemEditor(QWidget):
         hh.addWidget(self.equip_btn)
         self.equip_panel = None
         self._equip_wait = False
+        # PoB 의 Create custom 에 그대로 붙여넣을 수 있는 영문 아이템 글 (지금 고친 옵션 기준)
+        self.pob_btn = QPushButton("PoB 복사")
+        self.pob_btn.setObjectName("OverlayEdit")
+        self.pob_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pob_btn.setToolTip("지금 옵션 그대로 영문 아이템 글을 복사해요.\n"
+                                "PoB 아이템 탭 → Create custom 에 붙여넣으면 바로 들어가요.")
+        self.pob_btn.clicked.connect(self._copy_pob)
+        self._pob_btn_timer = QTimer(self, singleShot=True, interval=1800,
+                                     timeout=lambda: self.pob_btn.setText("PoB 복사"))
+        hh.addWidget(self.pob_btn)
         reset = QPushButton("원래대로")
         reset.setObjectName("OverlayEdit")
         reset.clicked.connect(self._reset)
@@ -1029,6 +1053,15 @@ class ItemEditor(QWidget):
             self._add_mod(part, kind)
 
     # ------------------------------------------------------------ 계산
+    def _copy_pob(self) -> None:
+        text, miss = compose_en(self.model, self._active_mods())
+        text = pob_item_text(text)
+        app = QApplication.instance()
+        app.setProperty("ed_own_clip", text)  # 앱이 이 복사를 새 아이템으로 다시 읽지 않게
+        QGuiApplication.clipboard().setText(text)
+        self.pob_btn.setText(f"복사됨 (번역 안 된 {len(miss)}줄 빠짐)" if miss else "복사됨 ✓")
+        self._pob_btn_timer.start(4000 if miss else 1800)
+
     def _active_mods(self) -> list[Mod]:
         return [m for m in self.model.mods if m.enabled]
 

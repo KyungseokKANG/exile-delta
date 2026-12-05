@@ -1443,7 +1443,7 @@ function es_equipment()
 		local opts = { }
 		for _, id in ipairs(slot.items or { }) do
 			local it = itemsTab.items[id]
-			if it then opts[#opts + 1] = { id = id, name = it.name, rarity = it.rarity } end
+			if it then opts[#opts + 1] = { id = id, name = it.name, rarity = it.rarity, base = it.baseName } end
 		end
 		res.slots[#res.slots + 1] = { slot = slotName, kind = kind, label = label, nodeId = slot.nodeId,
 			item = itemInfo(itemsTab.items[slot.selItemId]), options = opts }
@@ -1567,7 +1567,7 @@ function es_flasks()
 			local opts = { }
 			for _, id in ipairs(slot.items or { }) do
 				local it = itemsTab.items[id]
-				if it then opts[#opts + 1] = { id = id, name = it.name, rarity = it.rarity } end
+				if it then opts[#opts + 1] = { id = id, name = it.name, rarity = it.rarity, base = it.baseName } end
 			end
 			local e = { slot = sname, active = slot.active == true, item = itemInfo(item), options = opts }
 			if item then
@@ -1648,7 +1648,9 @@ end
 function es_item_catalog(slotName)
 	ensureItemDBs()
 	local itemsTab = build.itemsTab
+	local allSlots = (slotName == nil or slotName == "")  -- 슬롯 없이 부르면(＋아이템 추가) 전부
 	local function valid(it)
+		if allSlots then return true end
 		local ok, r = pcall(function() return itemsTab:IsItemValidForSlot(it, slotName) end)
 		return ok and r
 	end
@@ -1804,6 +1806,7 @@ function es_draft_edit(specJson)
 	local spec = (require "dkjson").decode(specJson) or { }
 	local item = esDraft
 	if not item then return { error = "no draft" } end
+	if spec.slot then esDraftSlot = spec.slot end  -- ＋아이템 추가: 넣을 부위를 바꾸면 '지금 장비 대비' 다시 계산
 	if spec.variant then
 		item.variant = tonumber(spec.variant)
 		item:BuildAndParseRaw()
@@ -2144,6 +2147,38 @@ function es_draft_equip(slotName)
 	local fresh = es_newobj("Item", item:BuildRaw())
 	itemsTab:AddItem(fresh, true)
 	return es_set_slot(slotName, fresh.id)
+end
+
+-- ＋아이템 추가: 빌드 아이템 목록에만 넣는다 (장착은 안 함 — 각 부위 드롭다운에 선택지로 뜸)
+function es_draft_add()
+	local item = esDraft
+	if not item then return { error = "no draft" } end
+	local itemsTab = build.itemsTab
+	local fresh = es_newobj("Item", item:BuildRaw())
+	itemsTab:AddItem(fresh, true)  -- noAutoEquip = true
+	itemsTab:PopulateSlots()
+	itemsTab:AddUndoState()
+	build.buildFlag = true
+	frame()
+	return { ok = true, id = fresh.id }
+end
+
+-- ＋아이템 추가: 지금 만든 draft 가 들어갈 수 있는 실제 장비 부위들 (라벨·현재 아이템 포함)
+function es_draft_slots()
+	local item = esDraft
+	if not item then return { error = "no draft" } end
+	local itemsTab = build.itemsTab
+	local eq = es_equipment()
+	local out = { }
+	for _, s in ipairs(eq.slots) do
+		local ok, v = pcall(function() return itemsTab:IsItemValidForSlot(item, s.slot) end)
+		if ok and v then
+			out[#out + 1] = { slot = s.slot, label = s.label, kind = s.kind,
+				current = s.item and s.item.name or nil, title = s.item and s.item.title or nil,
+				base = s.item and s.item.base or nil, rarity = s.item and s.item.rarity or nil }
+		end
+	end
+	return { slots = out }
 end
 
 -------------------------------------------------------------------------------
